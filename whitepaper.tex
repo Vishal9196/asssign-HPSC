@@ -1,0 +1,278 @@
+% HPSC 2026 Assignment 1 — IEEE-format white paper (Overleaf IEEEtran template).
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\graphicspath{{results/}{figures/}}
+
+% ========== EDIT: paste your real GitHub URL below (one line) ==========
+\newcommand{\GitHubRepoURL}{https://github.com/gvish/asssign-HPSC}
+% ======================================================================
+
+\title{OpenMP Parallelisation of a Three-Dimensional Discrete Element Method Solver for Spherical Particles}
+\author{Gvish \\ Indian Institute of Technology Mandi --- b23440}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Discrete element methods (DEM) are standard tools for predicting the motion and contact forces of large ensembles of particles. This work presents a translational three-dimensional DEM for $N$ spheres in a rectangular domain~\cite{cundall1979,silbert2001}: Hookean normal contacts with viscous damping, six-face wall interactions, and semi-implicit Euler integration in C++, parallelised with OpenMP. The implementation is verified against analytical and ideal single-particle motions, profiled in serial to isolate bottlenecks, and benchmarked for strong scaling on an institute CPU cluster. An optional uniform grid with cell-linked lists reduces pair candidacy for larger $N$. Source code and reproducibility scripts are available at \href{\GitHubRepoURL}{\texttt{GitHub repository}}. Large language model tools assisted with drafting and structure; all simulations and builds were checked by the author.
+
+To limit synchronisation overhead in the pair loop, contact forces are accumulated in thread-private buffers and reduced into the shared force array once per timestep~\cite{openmpSpec}.
+\end{abstract}
+
+\section{Introduction}
+Granular flows, powder handling, ball mills, bulk storage, and geomechanical simulations routinely require predicting trajectories and contact forces for enormous numbers of interacting particles~\cite{cundall1979}. DEM provides a particle-scale description in which each body obeys Newton's laws and contacts are replaced by constitutive force laws; when $N$ is large, the dominating cost is typically the particle--particle interaction phase.
+
+The present assignment~\cite{handout} requires a complete numerical study: mathematical model, serial C++ implementation, verification and profiling, OpenMP parallelisation, performance analysis, and a concise IEEE-style report with public repository access. The following sections develop the model and integration scheme (\S\ref{sec:math}--\S\ref{sec:timestepalg}), summarise parameters and complexity (\S\ref{sec:params}--\S\ref{sec:complexity}), present validation and scaling evidence (\S\ref{sec:verify}--\S\ref{sec:perf}), and close with an optional spatial-acceleration structure (\S\ref{sec:bonus}).
+
+\section{Mathematical formulation}
+\label{sec:math}
+Each sphere $i$ has position $\mathbf{x}_i\in\mathbb{R}^3$, velocity $\mathbf{v}_i$, mass $m_i>0$, and radius $R_i$. With gravitational acceleration $\mathbf{g}$ (m/s$^2$), Newton's second law gives
+\begin{equation}
+m_i\frac{\mathrm{d}\mathbf{v}_i}{\mathrm{d}t}=\mathbf{F}_i,\qquad \frac{\mathrm{d}\mathbf{x}_i}{\mathrm{d}t}=\mathbf{v}_i,
+\end{equation}
+where $\mathbf{F}_i = m_i\mathbf{g} + \sum_{j\neq i}\mathbf{F}^c_{ij} + \mathbf{F}^w_i$ combines pairwise contact forces $\mathbf{F}^c_{ij}$ and wall reactions $\mathbf{F}^w_i$.
+
+\paragraph{Linear spring--dashpot contact law}
+Following the discrete contact framework of Cundall and Strack~\cite{cundall1979}, for particles $i$ and $j$, define $\mathbf{r}_{ij}=\mathbf{x}_j-\mathbf{x}_i$, $d_{ij}=\|\mathbf{r}_{ij}\|$, unit normal $\mathbf{n}_{ij}=\mathbf{r}_{ij}/d_{ij}$ (when $d_{ij}>0$), and normal overlap $\delta_{ij}=R_i+R_j-d_{ij}$. The model treats nonzero overlap as elastic compression penalised by a linear spring of stiffness $k_n$ (N/m) and dissipates kinetic energy in the normal direction through a dashpot with coefficient $\gamma_n$ (kg/s). With normal relative speed $v_{n,ij}=(\mathbf{v}_j-\mathbf{v}_i)\cdot\mathbf{n}_{ij}$, the scalar force magnitude is
+\begin{equation}
+F_n=\max\bigl(0,\; k_n\delta_{ij}-\gamma_n v_{n,ij}\bigr),
+\qquad
+\mathbf{F}^c_{ij}=F_n\mathbf{n}_{ij}=-\mathbf{F}^c_{ji}.
+\end{equation}
+Physically, the spring term pushes particles apart in proportion to overlap; the damping term opposes relative motion along $\mathbf{n}_{ij}$ and models inelastic losses. The $\max(0,\cdot)$ ensures that contacts cannot generate tension: when the bracketed quantity would be negative (e.g., particles separating quickly), the contact force is set to zero instead of pulling the pair together, which would violate the unilateral nature of granular contact.
+
+The same one-dimensional normal law is applied at each planar wall of $[0,L_x]\times[0,L_y]\times[0,L_z]$ by replacing $\delta_{ij}$ with wall--particle overlap along the outward normal.
+
+\section{Numerical algorithm}
+\label{sec:num}
+Semi-implicit (symplectic Euler) integration reads
+\begin{equation}
+\mathbf{v}^{n+1}_i=\mathbf{v}^n_i+\frac{\Delta t}{m_i}\mathbf{F}^n_i,
+\qquad
+\mathbf{x}^{n+1}_i=\mathbf{x}^n_i+\mathbf{v}^{n+1}_i\Delta t,
+\end{equation}
+with $\Delta t$ (s) fixed in the reported experiments. Each timestep evaluates contact forces from the current positions (and velocities where damping appears), then updates velocities before positions.
+
+Brute-force contact detection iterates all unique pairs $(i,j)$ with $i<j$ and costs $\mathcal{O}(N^2)$ work per step. An optional uniform Cartesian grid with cell-linked lists restricts neighbour checks to nearby cells for large $N$ (\S\ref{sec:bonus}).
+
+\subsection{Timestep stability}
+\label{sec:stability}
+Explicit integration of stiff normal springs requires $\Delta t$ small compared with the characteristic contact period. For a particle of mass $m$ perturbed against a linear spring of stiffness $k_n$, an order-of-magnitude stability criterion is
+\begin{equation}
+\Delta t \lesssim \sqrt{\frac{m}{k_n}},
+\end{equation}
+so that the integrator resolves contact oscillations without spurious growth of energy or penetration. Smaller $\Delta t$ improves accuracy but increases the number of steps for a fixed physical duration; in practice $\Delta t$ is chosen conservatively and checked by convergence studies (Fig.~\ref{fig:dte}).
+
+\section{Timestep algorithm}
+\label{sec:timestepalg}
+For each time level $t_n \rightarrow t_{n+1}=t_n+\Delta t$:
+\begin{enumerate}
+  \item \textbf{Zero forces:} $\mathbf{F}_i \leftarrow \mathbf{0}$.
+  \item \textbf{Gravity:} $\mathbf{F}_i \leftarrow \mathbf{F}_i + m_i\mathbf{g}$.
+  \item \textbf{Particle--particle contacts:} for each $i<j$, if $\delta_{ij}>0$, compute $F_n$ and apply $\mathbf{F}_i\leftarrow\mathbf{F}_i+F_n\mathbf{n}_{ij}$, $\mathbf{F}_j\leftarrow\mathbf{F}_j-F_n\mathbf{n}_{ij}$.
+  \item \textbf{Wall contacts:} for each particle and each face, apply the wall analogue of the contact law.
+  \item \textbf{Integrate:} update $\mathbf{v}_i$ then $\mathbf{x}_i$ as above.
+  \item \textbf{Diagnostics:} kinetic energy, optional trajectory or configuration output.
+\end{enumerate}
+
+\section{Simulation parameters (for the reported results)}
+\label{sec:params}
+Unless stated otherwise, bulk benchmarks use a unit cube with $\Delta t=10^{-5}\,\mathrm{s}$, $k_n=5\times 10^{4}\,\mathrm{N/m}$, $\gamma_n=2\,\mathrm{kg/s}$, and $\mathbf{g}=(0,0,-9.81)\,\mathrm{m/s^2}$.
+
+For stability of the explicit integration of stiff normal contacts, $\Delta t$ must be sufficiently small; a common scale is $\Delta t \lesssim \sqrt{m/k_n}$ (cf.\ \S\ref{sec:stability}), which ensures that the timestep resolves the stiff spring response without spurious energy growth or excessive penetration. The chosen $\Delta t$ is therefore conservative relative to this scale for the particle mass and $k_n$ used here.
+
+For single-particle verification plots with longer physical time on the horizontal axis, some runs use a taller domain (larger $L_z$, and correspondingly larger $L_x,L_y$ for the constant-velocity case) while retaining these material parameters; this changes only the geometry available to the trajectory, not the force law.
+
+\section{Computational complexity and bottlenecks}
+\label{sec:complexity}
+Brute-force detection evaluates $N(N-1)/2$ particle pairs each step, hence $\mathcal{O}(N^2)$ work per timestep. Wall handling is $\mathcal{O}(N)$. In the OpenMP timestep, pair forces are accumulated in thread-private buffers before a reduction into the shared force array; this leads to synchronisation at parallel region boundaries and substantial memory traffic as threads read shared particle state. Measured speedup therefore typically falls below the ideal linear curve as thread count grows (\S\ref{sec:perf}).
+
+\section{Verification and testing}
+\label{sec:verify}
+\textbf{Test 1 (free fall):} With one particle released from rest, the numeric $z(t)$ is superimposed on $z(t)=z_0-\tfrac{1}{2}gt^2$ until the floor interacts. Fig.~\ref{fig:ff} shows close agreement with the quadratic ballistic law throughout the pre-contact interval; the error panel (Fig.~\ref{fig:ffe}) remains small there, which supports correct coupling of gravity and semi-implicit integration.
+
+\textbf{Test 2 (constant velocity):} With $\mathbf{g}=\mathbf{0}$, the trajectory is $x(t)=x_0+v_x t$ (linear in $t$). Fig.~\ref{fig:cv} verifies that the discrete integrator does not introduce curvature or drift in this ideal case.
+
+\textbf{Test 3 (damped bounce):} Floor impacts excite the spring--dashpot model; successive apex heights and kinetic energy should decay when $\gamma_n>0$. Fig.~\ref{fig:bounce_all} shows persistent bouncing with a decaying envelope in both height and energy; the magnified two-second excerpt highlights monotonic loss between peaks and confirms that normal damping dissipates mechanical energy rather than amplifying it.
+
+\textbf{Timestep study:} Fig.~\ref{fig:dte} plots $|z_{\mathrm{num}}-z_{\mathrm{exact}}|$ at fixed final time versus $\Delta t$ on logarithmic axes. A downward trend as $\Delta t$ decreases indicates convergence toward the analytical solution and provides empirical support for the chosen $\Delta t$ in production runs.
+
+\textbf{Parallel consistency:} For $N\in\{200,1000,5000\}$, serial and OpenMP runs are compared with \texttt{--mode verify}. Bitwise identity is generally not expected: parallel reduction of pair forces follows a different accumulation order than the serial loop, and IEEE-754 addition is not associative. Differences in final positions typically appear at the level of floating-point roundoff (often $\sim 10^{-9}$--$10^{-6}\,\mathrm{m}$ in magnitude, depending on $N$, step count, and compiler optimisations), which indicates numerical consistency with the serial baseline rather than a defect in the parallel formulation.
+
+\textbf{Configuration snapshot:} Fig.~\ref{fig:sxy} shows a three-dimensional scatter of particle centres at a saved timestep, illustrating spatial distribution for a multi-particle state.
+
+\begin{figure}[ht]
+\centering
+\begin{subfigure}[b]{0.32\textwidth}
+\includegraphics[width=\linewidth]{fig_freefall.png}
+\caption{Free fall vs analytical}
+\end{subfigure}
+\begin{subfigure}[b]{0.32\textwidth}
+\includegraphics[width=\linewidth]{fig_freefall_error.png}
+\caption{Error $z_{\mathrm{num}}-z_{\mathrm{analytical}}$}
+\label{fig:ffe}
+\end{subfigure}
+\begin{subfigure}[b]{0.32\textwidth}
+\includegraphics[width=\linewidth]{fig_constvel.png}
+\caption{Constant velocity ($\mathbf{g}=0$)}
+\label{fig:cv}
+\end{subfigure}
+\caption{Single-particle verification: quadratic free fall with small pre-contact error (a,b) and linear motion under zero gravity (c).}
+\label{fig:ff}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\begin{subfigure}[b]{0.48\textwidth}
+\includegraphics[width=\linewidth]{fig_bounce_z.png}
+\caption{$z(t)$ over full run}
+\label{fig:bz}
+\end{subfigure}
+\begin{subfigure}[b]{0.48\textwidth}
+\includegraphics[width=\linewidth]{fig_ke_bounce.png}
+\caption{Kinetic energy over full run}
+\label{fig:ke}
+\end{subfigure}
+\\[0.6em]
+\begin{subfigure}[b]{0.48\textwidth}
+\includegraphics[width=\linewidth]{fig_bounce_z_zoom.png}
+\caption{$z(t)$: magnified time window}
+\label{fig:bz_zoom}
+\end{subfigure}
+\begin{subfigure}[b]{0.48\textwidth}
+\includegraphics[width=\linewidth]{fig_ke_bounce_zoom.png}
+\caption{Kinetic energy: magnified window}
+\label{fig:ke_zoom}
+\end{subfigure}
+\caption{Bounce test: periodic motion with decaying amplitude and energy, consistent with viscous damping in the contact law.}
+\label{fig:bounce_all}
+\end{figure*}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.55\linewidth]{fig_dt_error.png}
+\caption{Timestep study: free-fall error vs $\Delta t$ at fixed final $T$ (log--log). Decreasing error indicates convergence of the time discretisation.}
+\label{fig:dte}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.6\linewidth]{fig_snapshot_3d.png}
+\caption{Multi-particle configuration: 3D scatter of sphere centres at a saved step.}
+\label{fig:sxy}
+\end{figure}
+
+\section{Profiling (serial)}
+\label{sec:profile}
+Stage timings in serial runs are collected with C++11 \texttt{std::chrono::high\_resolution\_clock}: the wall time between consecutive code landmarks bounds the duration of zeroing forces, gravity accumulation, pair interactions, wall interactions, and state integration within each call to \texttt{timestep\_serial}. An OpenMP build may use \texttt{omp\_get\_wtime()} for the same purpose; both approaches yield wall-clock intervals between stage markers. Means reported for profiling average these durations over many timesteps (e.g., several hundred) after an optional warmup.
+
+Because each timestep issues $\Theta(N^2)$ pair evaluations under brute force, whereas the other stages are $\mathcal{O}(N)$ or $\mathcal{O}(1)$ per particle, pair contact evaluation accumulates the largest share of wall time for moderate and large $N$. Memory access to particle coordinates and force arrays is irregular and cache-sensitive, further increasing the measured cost relative to lighter loops.
+
+\section{Parallel implementation}
+OpenMP~\cite{chapman2008,openmpSpec} parallelises the independent per-particle stages (zeroing, gravity, walls, integration) with static schedules. The pair loop is parallelised over index $i$ with a guided schedule: each thread accumulates pairwise contributions into a \emph{thread-local} force buffer indexed by particle id, after which a parallel reduction sums these buffers into the shared global $\mathbf{F}_i$. The trade-off is $\mathcal{O}(t\,N)$ temporary storage for $t$ threads and an explicit reduction phase with associated barriers.
+
+Parallel runs are cross-checked with the serial baseline using \texttt{verify}; residual discrepancies are interpreted as benign floating-point effects (\S\ref{sec:verify}), arising from reordering of additions rather than from data races on the force array.
+
+\section{Performance analysis}
+\label{sec:perf}
+Strong scaling is summarised by speedup $S(p)=T_1/T_p$ and efficiency $E(p)=S(p)/p$ for fixed workload. Ideal speedup corresponds to $S(p)=p$ and $E(p)=1$. Measured curves flatten as $p$ increases because (i) barriers and the reduction phase after the pair loop introduce synchronisation overhead, (ii) memory bandwidth and cache-coherence traffic limit throughput when many threads read shared particle data, and (iii) load imbalance in the pair loop---especially with guided scheduling---leaves some threads idle at the end of the parallel region. Together, these mechanisms explain the observed loss of efficiency at high $p$.
+
+When efficiency falls significantly below unity, each additional core contributes proportionally less useful work: useful parallel work grows sublinearly in $p$, while overhead components increase with the number of active threads. The multi-$N$ plots (Figs.~\ref{fig:multiN-runtime-w}--\ref{fig:multiN-eff-w}) further show that larger systems amortise parallel overhead more effectively than small-$N$ cases, where serial fractions and thread-management costs dominate.
+
+Table~\ref{tab:sc} and Figs.~\ref{fig:su}--\ref{fig:ef} illustrate representative scaling for a fixed benchmark configuration on the institute cluster (GCC~8.5, Red Hat~8), with thread placement controlled through OpenMP environment variables such as \texttt{OMP\_PROC\_BIND} and \texttt{OMP\_PLACES}.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.75\linewidth]{dem_runtime_multiN.png}
+\caption{Strong scaling, multiple particle counts: wall time vs thread count. Larger $N$ improves the parallel payoff; small systems remain overhead-limited.}
+\label{fig:multiN-runtime-w}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\begin{subfigure}[b]{0.48\textwidth}
+\includegraphics[width=\linewidth]{dem_speedup_multiN.png}
+\caption{Combined speedup}
+\label{fig:multiN-speedup-w}
+\end{subfigure}
+\begin{subfigure}[b]{0.48\textwidth}
+\includegraphics[width=\linewidth]{dem_efficiency_multiN.png}
+\caption{Combined efficiency}
+\label{fig:multiN-eff-w}
+\end{subfigure}
+\caption{Speedup and efficiency vs threads for $N\in\{200,1000,5000\}$. Efficiency below the ideal $1$ line signals overhead and resource contention.}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption{Strong scaling (wall time in seconds; illustrative cluster run).}
+\label{tab:sc}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+$p$ & $T_p$ & $S_p$ & $E_p$ \\
+\midrule
+1 & 37.33 & 1.00 & 1.00 \\
+2 & 29.98 & 1.25 & 0.62 \\
+4 & 19.24 & 1.94 & 0.49 \\
+8 & 11.96 & 3.12 & 0.39 \\
+16 & 8.07 & 4.62 & 0.29 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{subfigure}[b]{0.48\textwidth}
+\includegraphics[width=\linewidth]{dem_speedup.png}
+\caption{Speedup}
+\label{fig:su}
+\end{subfigure}
+\begin{subfigure}[b]{0.48\textwidth}
+\includegraphics[width=\linewidth]{dem_efficiency.png}
+\caption{Efficiency}
+\label{fig:ef}
+\end{subfigure}
+\caption{Representative benchmark speedup and efficiency. Sublinear speedup manifests as declining efficiency at high $p$.}
+\end{figure}
+
+\section{Bonus: neighbour search}
+\label{sec:bonus}
+A cell-linked list (\texttt{dem\_grid.cpp}) replaces the all-pairs search with neighbour queries over a bounded set of cells. For small $N$, building and traversing the grid may not repay its overhead; for large $N$, average neighbour count grows more slowly than $N$, improving practical performance.
+
+\section{Reference code}
+The file \texttt{simulation.cpp} is a minimal one-dimensional bounce demo included only as a pedagogical reference; it is not invoked by the submitted three-dimensional solver \texttt{dem\_sim}.
+
+\section{Reproducibility}
+Verification CSVs, scaling outputs, and matplotlib scripts under \texttt{scripts/} regenerate the figures. Benchmark means use repeated timed runs after warmup as implemented in \texttt{main.cpp}.
+
+\section{Limitations}
+The model is translational only (no spin, no tangential friction history); contact physics is linear in overlap. Extensions could add Coulomb friction, non-spherical shapes, or implicit integration for stiffer contacts.
+
+\section{Conclusions}
+A translational 3D DEM with linear damped contacts and semi-implicit Euler integration was implemented, verified, profiled, and parallelised with OpenMP using thread-local accumulation and reduction for pair forces. Strong scaling measurements exhibit the expected saturation of speedup and loss of efficiency as thread count grows, consistent with synchronisation, reduction cost, and memory-system limits. Optional spatial hashing mitigates quadratic pair cost for large $N$.
+
+\begin{thebibliography}{00}
+\bibitem{handout}
+G.~Bhutani, \textit{HPSC 2026 Course Assignment 1: OpenMP parallelisation of particle simulator}, Indian Institute of Technology Mandi, Mar.\ 2026.
+
+\bibitem{cundall1979}
+P.~A.~Cundall and O.~D.~L.~Strack, ``A discrete numerical model for granular assemblies,'' \textit{G\'eotechnique}, vol.~29, no.~1, pp.~47--65, 1979.
+
+\bibitem{silbert2001}
+L.~E.~Silbert, D.~Erta\c{s}, G.~S.~Grest, T.~C.~Halsey, D.~Levine, and S.~J.~Plimpton, ``Granular flow down an inclined plane: Bagnold scaling and rheology,'' \textit{Phys. Rev. E}, vol.~64, no.~5, 051302, 2001.
+
+\bibitem{openmpSpec}
+OpenMP Architecture Review Board, \textit{OpenMP Application Programming Interface Specification}, Version 5.2, Nov.\ 2021.
+
+\bibitem{chapman2008}
+B.~Chapman, G.~Jost, and R.~van der Pas, \textit{Using OpenMP---Portable Shared Memory Parallel Programming}. MIT Press, 2008.
+\end{thebibliography}
+
+\end{document}

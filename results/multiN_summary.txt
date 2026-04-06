@@ -1,0 +1,3 @@
+N=200: best runtime=2.15162s at 16 threads; runtime at 32T=2.48605s; strong-eff@16T=0.072; strong-eff@32T=0.031
+N=1000: best runtime=16.34300s at 16 threads; runtime at 32T=18.19180s; strong-eff@16T=0.238; strong-eff@32T=0.107
+N=5000: best runtime=43.72870s at 32 threads; runtime at 32T=43.72870s; strong-eff@16T=0.373; strong-eff@32T=0.196
